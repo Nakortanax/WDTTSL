@@ -1,11 +1,10 @@
-name: Build VPNSL 1.0.10 APK
+name: Build VPNSL 1.0.11 APK
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - wdttsl-build
-      - android-v1.0.10-server-deploy-fix
+      - android-v1.0.11-full-tunnel-vk-account
 
 permissions:
   contents: write
@@ -156,6 +155,19 @@ jobs:
           PY
           bash -n app/src/main/assets/deploy.sh
 
+      - name: Apply VPNSL 1.0.11 account auth and diagnostics
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git apply --check wdttsl-custom/v111-account-diagnostics.patch
+          git apply wdttsl-custom/v111-account-diagnostics.patch
+          grep -F 'versionCode = 1011' app/build.gradle.kts
+          grep -F 'versionName = "1.0.11"' app/build.gradle.kts
+          grep -F 'RoutingSourceMode.FULL_TUNNEL to "Весь трафик"' app/src/main/java/com/csqtt/client/ui/ExceptionsTab.kt
+          grep -F 'builder.addRoute("0.0.0.0", 0)' app/src/main/java/com/csqtt/client/TunVpnService.kt
+          grep -F 'turn_allocate_status' app/src/main/java/com/csqtt/client/TunnelManager.kt
+          grep -F 'MODE_ACCOUNT' app/src/main/java/com/csqtt/client/Constants.kt
+
       - name: Run Android unit tests
         shell: bash
         run: |
@@ -171,7 +183,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: VPNSL-1.0.10-gradle-diagnostics
+          name: VPNSL-1.0.11-gradle-diagnostics
           path: |
             gradle-test.log
             app/src/main/java/com/csqtt/client/MainActivity.kt
@@ -303,51 +315,16 @@ jobs:
           x86="$(find app/build/outputs/apk/debug -type f -name '*x86_64*debug*.apk' | head -n1)"
           universal="$(find app/build/outputs/apk/debug -type f -name '*universal*debug*.apk' | head -n1)"
           test -n "$arm64" && test -n "$armv7" && test -n "$x86" && test -n "$universal"
-          cp "$arm64" dist/VPNSL-1.0.10-arm64-v8a.apk
-          cp "$armv7" dist/VPNSL-1.0.10-armeabi-v7a.apk
-          cp "$x86" dist/VPNSL-1.0.10-x86_64.apk
-          cp "$universal" dist/VPNSL-1.0.10-universal.apk
+          cp "$arm64" dist/VPNSL-1.0.11-arm64-v8a.apk
+          cp "$armv7" dist/VPNSL-1.0.11-armeabi-v7a.apk
+          cp "$x86" dist/VPNSL-1.0.11-x86_64.apk
+          cp "$universal" dist/VPNSL-1.0.11-universal.apk
           sha256sum dist/*.apk | tee dist/SHA256SUMS.txt
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VPNSL-1.0.10-apks
+          name: VPNSL-1.0.11-apks
           path: dist/
           if-no-files-found: error
           retention-days: 30
-
-      - name: Publish GitHub Release 1.0.10
-        if: github.event_name == 'push' && contains(github.event.head_commit.message, 'Release VPNSL 1.0.10')
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euxo pipefail
-          cat > /tmp/release-notes.md <<'EOF'
-          VPNSL 1.0.10
-
-          Основное изменение:
-          - исправлена установка/переустановка сервера из Android-приложения;
-          - встроенный deploy.sh перед отправкой по SSH/SFTP всегда нормализуется CRLF/CR -> LF;
-          - UTF-8 BOM удаляется автоматически;
-          - после загрузки на сервер выполняются дополнительная очистка CR и bash -n до изменения работающего CSQTT runtime;
-          - тот же механизм используется при штатном удалении сервера;
-          - GitHub Actions проверяет исходный deploy.sh и копию deploy.sh внутри готового APK;
-          - в APK теперь гарантированно встраиваются проверенные серверные бинарники amd64, arm64 и armv7 из опубликованного Windows 1.0.2 пакета;
-          - перед упаковкой amd64-бинарник проверяется по маркеру протокола CSQTT-WIRE-3, а готовый APK проверяется на наличие всех трёх серверных бинарников;
-          - добавлены regression tests на ошибку $'\\r': command not found / set: pipefail;
-          - маршрутизация VPNSL 1.0.9 сохранена: Full Tunnel по умолчанию, «Приложения», «IP / файлы» и генератор маршрутов.
-          EOF
-
-          if gh release view v1.0.10 >/dev/null 2>&1; then
-            gh release upload v1.0.10 dist/VPNSL-1.0.10-*.apk dist/SHA256SUMS.txt --clobber
-            gh release edit v1.0.10 --title "VPNSL 1.0.10" --notes-file /tmp/release-notes.md
-          else
-            gh release create v1.0.10 \
-              dist/VPNSL-1.0.10-*.apk \
-              dist/SHA256SUMS.txt \
-              --target "$GITHUB_SHA" \
-              --title "VPNSL 1.0.10" \
-              --notes-file /tmp/release-notes.md
-          fi
