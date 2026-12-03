@@ -1,0 +1,531 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index adbe25f..e4e8b83 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -69,8 +69,8 @@ android {
+         applicationId = "wdttsl.android"
+         minSdk = 26
+         targetSdk = 37
+-        versionCode = 1010
+-        versionName = "1.0.10"
++        versionCode = 1011
++        versionName = "1.0.11"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+         vectorDrawables {
+diff --git a/app/src/main/java/com/csqtt/client/ConnectionSource.kt b/app/src/main/java/com/csqtt/client/ConnectionSource.kt
+index 2c78f7d..12071b1 100644
+--- a/app/src/main/java/com/csqtt/client/ConnectionSource.kt
++++ b/app/src/main/java/com/csqtt/client/ConnectionSource.kt
+@@ -15,7 +15,11 @@ data class ConnectionSource(
+ )
+ 
+ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
+-    val invalidHashes = VkHashValidationCodec.decode(store.vkHashCheckResults.first())
++    val accountMode = store.vkAuthMode.first() == CsqttConstants.VkAuth.MODE_ACCOUNT
++    // Anonymous hash validation returns 960/9005 even for calls accessible to
++    // a signed-in VK participant; never discard those links in account mode.
++    val invalidHashes = if (accountMode) emptyMap() else
++        VkHashValidationCodec.decode(store.vkHashCheckResults.first())
+     fun activeHashes(raw: String): String = VkHashValidationCodec.active(
+         raw.split(Regex("[,\\s\\n]+")),
+         invalidHashes,
+diff --git a/app/src/main/java/com/csqtt/client/Constants.kt b/app/src/main/java/com/csqtt/client/Constants.kt
+index d1009a4..4ffff57 100644
+--- a/app/src/main/java/com/csqtt/client/Constants.kt
++++ b/app/src/main/java/com/csqtt/client/Constants.kt
+@@ -47,6 +47,7 @@ object CsqttConstants {
+ 
+     object VkAuth {
+         const val MODE_CALLS = "vkcalls"
++        const val MODE_ACCOUNT = "account"
+         const val MODE_CAPTCHA = "legacy"
+         const val MODE_AUTO_JS = "auto_js"
+     }
+diff --git a/app/src/main/java/com/csqtt/client/SettingsStore.kt b/app/src/main/java/com/csqtt/client/SettingsStore.kt
+index d5687c4..a3493b4 100644
+--- a/app/src/main/java/com/csqtt/client/SettingsStore.kt
++++ b/app/src/main/java/com/csqtt/client/SettingsStore.kt
+@@ -365,6 +365,7 @@ class SettingsStore(context: Context) {
+         val profile = prefs[ACTIVE_PROFILE] ?: 0
+         when (prefs[getProfileKey(VK_AUTH_MODE, profile)]) {
+             CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
++            CsqttConstants.VkAuth.MODE_ACCOUNT -> CsqttConstants.VkAuth.MODE_ACCOUNT
+             CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
+             else -> CsqttConstants.VkAuth.MODE_CALLS
+         }
+@@ -813,6 +814,7 @@ class SettingsStore(context: Context) {
+             val profile = prefs[ACTIVE_PROFILE] ?: 0
+             val normalized = when (mode) {
+                 CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
++                CsqttConstants.VkAuth.MODE_ACCOUNT -> CsqttConstants.VkAuth.MODE_ACCOUNT
+                 CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
+                 else -> CsqttConstants.VkAuth.MODE_CALLS
+             }
+diff --git a/app/src/main/java/com/csqtt/client/TunnelManager.kt b/app/src/main/java/com/csqtt/client/TunnelManager.kt
+index 7860ee7..cef1905 100644
+--- a/app/src/main/java/com/csqtt/client/TunnelManager.kt
++++ b/app/src/main/java/com/csqtt/client/TunnelManager.kt
+@@ -888,6 +888,7 @@ object TunnelManager {
+ 
+         val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
+         val jsAuthMode = params.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
++        val accountAuthMode = params.vkAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT
+         if (jsAuthMode && !jsHashMode) {
+             failStartLocked("vk_js_mode_error", "Ошибка: режим работы Auto JS требует хеши Auto JS")
+             return
+@@ -896,7 +897,7 @@ object TunnelManager {
+             failStartLocked("hash_error", "Ошибка: Хеш не указан")
+             return
+         }
+-        if (jsHashMode && params.vkAccessToken.isBlank()) {
++        if ((jsHashMode || accountAuthMode) && params.vkAccessToken.isBlank()) {
+             failStartLocked("vk_token_error", "Ошибка: VK access token не указан")
+             return
+         }
+@@ -976,7 +977,7 @@ object TunnelManager {
+             failStartLocked("critical_start_error", "Критическая ошибка запуска: ${e.readableMessage()}")
+             return
+         }
+-        if (jsHashMode) {
++        if (jsHashMode || accountAuthMode) {
+             val bootstrap = JSONObject()
+                 .put("token", params.vkAccessToken)
+                 .toString()
+@@ -1266,6 +1267,24 @@ object TunnelManager {
+                             val suffix = if (failed) "" else " ✓"
+                             updateProcessLog(identity, "vk_js_account_fallback_progress", "[VK JS] $text$suffix", 17, failed, if (failed) LogLevel.ERR else LogLevel.OK)
+                         }
++                        lineTrim.contains("[VK AUTH]") -> {
++                            val message = lineTrim.substringAfter("[VK AUTH]").trim()
++                            val completed = message.contains("получены", ignoreCase = true)
++                            updateProcessLog(
++                                identity,
++                                if (completed) "vk_account_turn_ready" else "vk_account_authorizing",
++                                "[VK AUTH] $message",
++                                58,
++                                false,
++                                if (completed) LogLevel.OK else LogLevel.LOG,
++                            )
++                        }
++                        lineTrim.contains("[VK Auth] Trying credentials") -> {
++                            updateProcessLog(identity, "vk_legacy_try", "[VK Auth] Запасная авторизация VK...", 58, false)
++                        }
++                        lineTrim.contains("[VK Auth] Success with client_id") -> {
++                            updateProcessLog(identity, "vk_legacy_success", "[VK Auth] Резервная авторизация успешна ✓", 58, false, LogLevel.OK)
++                        }
+                         lineTrim.contains("[WRAP]") -> {
+                             updateProcessLog(identity, "wrap_status", "[WRAP] Ключ вычислен ✓", 10, false, LogLevel.OK)
+                         }
+@@ -1289,16 +1308,18 @@ object TunnelManager {
+                             val turnError = TunnelLogPolicy.isTurnStreamFailure(lineTrim) || isError
+                             val (stableKey, priority) = when {
+                                 turnError -> "turn_error_${text.hashCode()}" to 99
++                                text.contains("Allocate", true) -> "turn_allocate_status" to 51
++                                text.contains("Подключение к", true) -> "turn_connect_status" to 50
+                                 text.contains("CreatePermission", true) -> "turn_permission_status" to 52
+                                 text.contains("ChannelBind", true) || text.contains("Канал", true) -> "turn_channel_status" to 53
+                                 text.contains("готова к передаче", true) -> "turn_ready_status" to 54
+                                 text.contains("Refresh", true) -> "turn_refresh_status" to 55
+-                                else -> null to 0
+-                            }
+-                            if (stableKey != null) {
+-                                updateProcessLog(identity, stableKey, "[TURN] $text", priority, turnError, if (turnError) LogLevel.ERR else LogLevel.LOG)
++                                else -> "turn_other_${text.take(48).hashCode()}" to 54
+                             }
++                            updateProcessLog(identity, stableKey, "[TURN] $text", priority, turnError, if (turnError) LogLevel.ERR else LogLevel.LOG)
+                         }
++                        lineTrim.contains("[СЕССИЯ") && lineTrim.contains("Relay:") ->
++                            updateProcessLog(identity, "turn_allocated", "[TURN] Allocate завершён", 51, false, LogLevel.OK)
+                         lineTrim.contains("Рукопожатие...") ->
+                             updateProcessLog(identity, "peer_handshake", "Рукопожатие...", 65, false)
+ 
+@@ -1388,8 +1409,10 @@ object TunnelManager {
+                             val restartDelayMs = (2_000L shl backoffShift)
+                                 .coerceAtMost(CRASH_RESTART_MAX_DELAY_MS)
+                             scheduleRestartLocked(restartContext, restartParams, identity.ticket.epoch, restartDelayMs)
+-                        } else if (!lifecycleState.isDesiredRunning()) {
+-                            running.value = false
++                        } else {
++                            val exitCode = initialExitCode ?: runCatching { targetProcess.exitValue() }.getOrNull()
++                            updateLog("process_exit", "Rust-клиент завершился (код ${exitCode ?: "?"}).", 99, exitCode != 0)
++                            if (!lifecycleState.isDesiredRunning()) running.value = false
+                         }
+                     }
+                 }
+diff --git a/app/src/main/java/com/csqtt/client/TunnelService.kt b/app/src/main/java/com/csqtt/client/TunnelService.kt
+index 9bbc815..6cbd455 100644
+--- a/app/src/main/java/com/csqtt/client/TunnelService.kt
++++ b/app/src/main/java/com/csqtt/client/TunnelService.kt
+@@ -211,7 +211,8 @@ class TunnelService : Service() {
+                             sessionSalt = salt,
+                             allowHashRedistribution = resolvedHashes.allowWorkerRedistribution,
+                             vkHashMode = resolvedHashes.mode,
+-                            vkAccessToken = resolvedHashes.accessToken,
++                            vkAccessToken = if (vkAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT)
++                                store.vkAccessToken.first() else resolvedHashes.accessToken,
+                         )
+                         launch(Dispatchers.Main) {
+                             startTunnel(params)
+@@ -373,7 +374,8 @@ class TunnelService : Service() {
+                     sessionSalt = salt,
+                     allowHashRedistribution = restoredHashes?.allowWorkerRedistribution == true,
+                     vkHashMode = restoredHashes?.mode ?: CsqttConstants.VkAutoHash.MODE_MANUAL,
+-                    vkAccessToken = restoredHashes?.accessToken.orEmpty(),
++                    vkAccessToken = if (vkAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT)
++                        store.vkAccessToken.first() else restoredHashes?.accessToken.orEmpty(),
+                 )
+                 if (
+                     params.peer.isNotEmpty() &&
+@@ -1056,6 +1058,7 @@ class TunnelService : Service() {
+     private fun sanitizeVkAuthMode(mode: String?): String {
+         return when (mode?.lowercase()) {
+             CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
++            CsqttConstants.VkAuth.MODE_ACCOUNT -> CsqttConstants.VkAuth.MODE_ACCOUNT
+             CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
+             else -> CsqttConstants.VkAuth.MODE_CALLS
+         }
+diff --git a/app/src/main/java/com/csqtt/client/VkModePolicy.kt b/app/src/main/java/com/csqtt/client/VkModePolicy.kt
+index f2435eb..f05add2 100644
+--- a/app/src/main/java/com/csqtt/client/VkModePolicy.kt
++++ b/app/src/main/java/com/csqtt/client/VkModePolicy.kt
+@@ -15,6 +15,7 @@ internal fun normalizeVkModeSelection(
+ ): VkModeSelection {
+     val authMode = when (requestedAuthMode) {
+         CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
++        CsqttConstants.VkAuth.MODE_ACCOUNT -> CsqttConstants.VkAuth.MODE_ACCOUNT
+         CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
+         else -> CsqttConstants.VkAuth.MODE_CALLS
+     }
+@@ -24,6 +25,8 @@ internal fun normalizeVkModeSelection(
+         else -> CsqttConstants.VkAutoHash.MODE_MANUAL
+     }
+     return when {
++        authMode == CsqttConstants.VkAuth.MODE_ACCOUNT ->
++            VkModeSelection(authMode = authMode, hashMode = CsqttConstants.VkAutoHash.MODE_MANUAL)
+         authMode == CsqttConstants.VkAuth.MODE_AUTO_JS ||
+             hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
+             VkModeSelection(
+@@ -40,6 +43,7 @@ internal fun vkHashModeForAuthMode(
+     hasVkToken: Boolean,
+ ): String = when (requestedAuthMode) {
+     CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAutoHash.MODE_AUTO_JS
++    CsqttConstants.VkAuth.MODE_ACCOUNT -> CsqttConstants.VkAutoHash.MODE_MANUAL
+     CsqttConstants.VkAuth.MODE_CALLS -> if (currentHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
+         if (hasVkToken) CsqttConstants.VkAutoHash.MODE_AUTO_API else CsqttConstants.VkAutoHash.MODE_MANUAL
+     } else {
+diff --git a/app/src/main/java/com/csqtt/client/ui/ConnectionTab.kt b/app/src/main/java/com/csqtt/client/ui/ConnectionTab.kt
+index f77eb1d..0395464 100644
+--- a/app/src/main/java/com/csqtt/client/ui/ConnectionTab.kt
++++ b/app/src/main/java/com/csqtt/client/ui/ConnectionTab.kt
+@@ -112,10 +112,11 @@ internal fun ConnectionTab(
+ 
+     val parsedLink = remember(csqttLink) { parseCsqttLink(csqttLink) }
+     val linkHashes = parsedLink?.hashes.orEmpty()
+-    val manualHashes = remember(vkHashes, vkHashCheckResultsJson) {
++    val manualHashes = remember(vkHashes, vkHashCheckResultsJson, vkAuthMode) {
+         VkHashValidationCodec.active(
+             vkHashes.split(Regex("[,\\s\\n]+")),
+-            VkHashValidationCodec.decode(vkHashCheckResultsJson),
++            if (vkAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) emptyMap() else
++                VkHashValidationCodec.decode(vkHashCheckResultsJson),
+         )
+     }
+     val accountAutoJsMode = vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
+@@ -124,7 +125,8 @@ internal fun ConnectionTab(
+         savedHashMode != null && savedHashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
+     )
+     val vkTokenActive = savedVkAccessToken?.isNotBlank() == true
+-    val hashesReady = hashSettingsLoaded && when {
++    val hashesReady = hashSettingsLoaded &&
++        (vkAuthMode != CsqttConstants.VkAuth.MODE_ACCOUNT || vkTokenActive) && when {
+         csqttLinkMode && linkHashes.isNotEmpty() -> true
+         autoHashMode -> vkTokenActive
+         else -> manualHashes.isNotEmpty()
+@@ -505,6 +507,7 @@ private fun obfsDisplayName(mode: String): String = when (mode) {
+ 
+ private fun workModeDisplayName(mode: String): String = when (mode) {
+     CsqttConstants.VkAuth.MODE_CAPTCHA -> "Капча"
++    CsqttConstants.VkAuth.MODE_ACCOUNT -> "VK аккаунт"
+     CsqttConstants.VkAuth.MODE_AUTO_JS -> "Авто ВК"
+     else -> "Авто"
+ }
+diff --git a/app/src/main/java/com/csqtt/client/ui/SettingsTab.kt b/app/src/main/java/com/csqtt/client/ui/SettingsTab.kt
+index e0730c9..045af86 100644
+--- a/app/src/main/java/com/csqtt/client/ui/SettingsTab.kt
++++ b/app/src/main/java/com/csqtt/client/ui/SettingsTab.kt
+@@ -181,8 +181,11 @@ internal fun SettingsTabContent(
+     val allHashes = remember(vkHash1, vkHash2, vkHash3, vkHash4, vkHash5, vkHash6) {
+         listOf(vkHash1, vkHash2, vkHash3, vkHash4, vkHash5, vkHash6)
+     }
+-    val uniqueHashes = remember(vkHash1, vkHash2, vkHash3, vkHash4, vkHash5, vkHash6, vkHashCheckResults) {
+-        VkHashValidationCodec.active(allHashes, vkHashCheckResults)
++    val uniqueHashes = remember(vkHash1, vkHash2, vkHash3, vkHash4, vkHash5, vkHash6, vkHashCheckResults, vkAuthMode) {
++        VkHashValidationCodec.active(
++            allHashes,
++            if (vkAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) emptyMap() else vkHashCheckResults,
++        )
+     }
+     val parsedCsqttLink = remember(linkText) { parseCsqttLink(linkText) }
+     val linkHashes = parsedCsqttLink?.hashes.orEmpty()
+@@ -720,6 +723,7 @@ internal fun SettingsTabContent(
+                     options = listOf(
+                         CsqttConstants.VkAuth.MODE_CAPTCHA to "Капча",
+                         CsqttConstants.VkAuth.MODE_CALLS to "Авто",
++                        CsqttConstants.VkAuth.MODE_ACCOUNT to "VK аккаунт",
+                         CsqttConstants.VkAuth.MODE_AUTO_JS to "Авто ВК",
+                     ),
+                     enabled = true,
+@@ -727,6 +731,7 @@ internal fun SettingsTabContent(
+                         when (mode) {
+                             CsqttConstants.VkAuth.MODE_CAPTCHA -> ModeIndicator(progress = 0.30f, color = Color(0xFFE53935))
+                             CsqttConstants.VkAuth.MODE_CALLS -> ModeIndicator(progress = 0.78f, color = Color(0xFF43A047))
++                            CsqttConstants.VkAuth.MODE_ACCOUNT -> ModeIndicator(progress = 0.85f, color = Color(0xFF43A047))
+                             CsqttConstants.VkAuth.MODE_AUTO_JS -> ModeIndicator(progress = 1.0f, color = Color(0xFF43A047))
+                             else -> null
+                         }
+diff --git a/app/src/main/java/com/csqtt/client/ui/components/CsqttScreen.kt b/app/src/main/java/com/csqtt/client/ui/components/CsqttScreen.kt
+index 6b3fa0f..f3a129b 100644
+--- a/app/src/main/java/com/csqtt/client/ui/components/CsqttScreen.kt
++++ b/app/src/main/java/com/csqtt/client/ui/components/CsqttScreen.kt
+@@ -78,7 +78,7 @@ fun CsqttScreen(
+                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                 ) {
+                     Text(
+-                        text = "1.0.10 by Sazhaev-IA",
++                        text = "1.0.11 by Sazhaev-IA",
+                         style = MaterialTheme.typography.labelLarge,
+                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                     )
+diff --git a/app/src/main/java/com/csqtt/client/ui/tunnel/WorkModeInfoDialog.kt b/app/src/main/java/com/csqtt/client/ui/tunnel/WorkModeInfoDialog.kt
+index 426c088..3d72521 100644
+--- a/app/src/main/java/com/csqtt/client/ui/tunnel/WorkModeInfoDialog.kt
++++ b/app/src/main/java/com/csqtt/client/ui/tunnel/WorkModeInfoDialog.kt
+@@ -28,6 +28,13 @@ import com.csqtt.client.ui.design.CsqttShapes
+ @Composable
+ internal fun WorkModeInfoDialog(mode: String? = null, onDismiss: () -> Unit) {
+     val (title, text) = when (mode) {
++        CsqttConstants.VkAuth.MODE_ACCOUNT -> "Режим «VK аккаунт»" to """
++            • Авторизованный VK-аккаунт присоединяется к уже созданному звонку по сохранённому VK-хешу.
++            • Нужен вход в VK через кнопку в настройках. Токен хранится только на устройстве в зашифрованном виде.
++            • Анонимный путь VK Calls и решение капчи не используются.
++            • Участие в звонке может отображаться в VK; возможны ограничения аккаунта.
++            • Применяется с ручными хешами, существующий сервер VPN менять не нужно.
++        """.trimIndent()
+         CsqttConstants.VkAuth.MODE_CAPTCHA -> "Режим «Капча»" to """
+             • Старый метод получения credentials через эмуляцию браузерного клиента.
+             • При таком способе VK может потребовать прохождение капчи.
+diff --git a/app/src/test/java/com/csqtt/client/VkModePolicyTest.kt b/app/src/test/java/com/csqtt/client/VkModePolicyTest.kt
+index 246ea1a..78c3166 100644
+--- a/app/src/test/java/com/csqtt/client/VkModePolicyTest.kt
++++ b/app/src/test/java/com/csqtt/client/VkModePolicyTest.kt
+@@ -115,4 +115,34 @@ class VkModePolicyTest {
+             ),
+         )
+     }
++    @Test
++    fun accountModeUsesManualHashesWithoutLosingSelectedMode() {
++        assertEquals(
++            VkModeSelection(
++                CsqttConstants.VkAuth.MODE_ACCOUNT,
++                CsqttConstants.VkAutoHash.MODE_MANUAL,
++            ),
++            normalizeVkModeSelection(
++                requestedAuthMode = CsqttConstants.VkAuth.MODE_ACCOUNT,
++                requestedHashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API,
++                hasVkToken = true,
++            ),
++        )
++        assertEquals(
++            CsqttConstants.VkAuth.MODE_ACCOUNT,
++            vkAuthModeForHashMode(
++                CsqttConstants.VkAutoHash.MODE_MANUAL,
++                CsqttConstants.VkAuth.MODE_ACCOUNT,
++            ),
++        )
++        assertEquals(
++            CsqttConstants.VkAutoHash.MODE_MANUAL,
++            vkHashModeForAuthMode(
++                CsqttConstants.VkAuth.MODE_ACCOUNT,
++                CsqttConstants.VkAutoHash.MODE_AUTO_JS,
++                hasVkToken = true,
++            ),
++        )
++    }
++
+ }
+diff --git a/rust-client/auth.rs b/rust-client/auth.rs
+index d380962..75a22ba 100644
+--- a/rust-client/auth.rs
++++ b/rust-client/auth.rs
+@@ -73,6 +73,7 @@ impl std::error::Error for CallUnavailable {}
+ pub struct VkAuth {
+     mode: Arc<str>,
+     auto_js: Option<Arc<CredentialBroker>>,
++    account_token: Option<Arc<str>>,
+     profile: Profile,
+     credentials: Arc<[VkCredentials]>,
+     captcha: Arc<CaptchaSolver>,
+@@ -93,17 +94,21 @@ impl VkAuth {
+         client_ids: &[String],
+         captcha: Arc<CaptchaSolver>,
+         auto_js: Option<Arc<CredentialBroker>>,
++        account_token: Option<String>,
+     ) -> Self {
+         let mode = if mode.eq_ignore_ascii_case("auto_js") {
+             "auto_js"
+-        } else if mode.eq_ignore_ascii_case("legacy") {
++        } else if mode.eq_ignore_ascii_case("legacy") || mode.eq_ignore_ascii_case("captcha") {
+             "legacy"
++        } else if mode.eq_ignore_ascii_case("account") {
++            "account"
+         } else {
+             "vkcalls"
+         };
+         Self {
+             mode: Arc::from(mode),
+             auto_js,
++            account_token: account_token.map(Arc::from),
+             profile,
+             credentials: load_credentials(client_ids).into(),
+             captcha,
+@@ -120,6 +125,12 @@ impl VkAuth {
+     }
+ 
+     pub async fn get_credentials(&self, link: &str, stream_id: usize) -> Result<TurnCredentials> {
++        if self.mode.as_ref() == "account" {
++            let token = self.account_token.as_deref()
++                .context("VK аккаунт: токен не передан клиенту")?;
++            crate::log_error!("[STREAM {stream_id}] [VK AUTH] Авторизация через аккаунт VK");
++            return crate::vk_js_calls::join_existing_call(token, link, &self.profile).await;
++        }
+         if self.mode.as_ref() == "auto_js" {
+             let credential_id = stream_id / 100;
+             let auto_js_result = match self.auto_js.as_ref() {
+diff --git a/rust-client/main.rs b/rust-client/main.rs
+index 735b804..7417c0e 100644
+--- a/rust-client/main.rs
++++ b/rust-client/main.rs
+@@ -171,6 +171,10 @@ async fn run(arguments: Arguments) -> Result<()> {
+     }
+     let js_hash_mode = arguments.vk_hash_mode == "auto_js";
+     let js_auth_mode = arguments.vk_auth_mode == "auto_js";
++    let vk_account_mode = arguments.vk_auth_mode == "account";
++    if vk_account_mode && js_hash_mode {
++        bail!("[VK AUTH] Режим VK аккаунта использует существующие VK-хеши, не Auto JS");
++    }
+     if js_auth_mode && !js_hash_mode {
+         bail!("[КЛИЕНТ] Режим авторизации Auto JS требует режим хешей Auto JS");
+     }
+@@ -187,6 +191,15 @@ async fn run(arguments: Arguments) -> Result<()> {
+     let session_profile = profiles::random_profile(&arguments.fingerprint);
+     let mut js_calls = None;
+     let mut js_credential_broker = None;
++    let account_token = if vk_account_mode {
++        let bootstrap = read_vk_js_bootstrap().await?;
++        if bootstrap.token.trim().is_empty() {
++            bail!("[VK AUTH] Отсутствует токен: войдите в VK в приложении");
++        }
++        Some(bootstrap.token)
++    } else {
++        None
++    };
+     let hash_source = if js_hash_mode {
+         let bootstrap = read_vk_js_bootstrap().await?;
+         let started = vk_js_calls::start(
+@@ -232,6 +245,7 @@ async fn run(arguments: Arguments) -> Result<()> {
+         &client_ids,
+         captcha.clone(),
+         js_credential_broker,
++        account_token,
+     ));
+     let stats = Arc::new(Stats::default());
+     let paused = Arc::new(PauseGate::new());
+diff --git a/rust-client/vk_js_calls.rs b/rust-client/vk_js_calls.rs
+index 13d31a0..59177f9 100644
+--- a/rust-client/vk_js_calls.rs
++++ b/rust-client/vk_js_calls.rs
+@@ -214,6 +214,68 @@ impl CredentialBroker {
+     }
+ }
+ 
++
++fn existing_join_hash(link: &str) -> Result<&str> {
++    let candidate = join_hash(link).context("VK: пустая ссылка звонка")?;
++    if candidate.len() > 256
++        || !candidate.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
++    {
++        bail!("VK: недопустимый формат ссылки звонка");
++    }
++    Ok(candidate)
++}
++
++/// A user-approved, logged-in VK account joins an EXISTING call instead of
++/// requesting anonymous VK Calls tokens.  The access token arrives on stdin,
++/// never in CLI args, and is never written to logs or the VPN server.
++pub async fn join_existing_call(
++    access_token: &str,
++    link: &str,
++    profile: &Profile,
++) -> Result<TurnCredentials> {
++    if access_token.trim().is_empty() {
++        bail!("VK аккаунт: отсутствует токен, войдите в VK заново");
++    }
++    let join_id = existing_join_hash(link)?;
++    let client = Client::builder()
++        .impersonate(profile.impersonate)
++        .impersonate_os(profile.os)
++        .timeout(Duration::from_secs(15))
++        .connect_timeout(Duration::from_secs(8))
++        .redirect(primp::redirect::Policy::limited(5))
++        .dns_resolver(crate::dns::global())
++        .build()
++        .context("VK аккаунт: инициализация HTTPS")?;
++    let device_id = Uuid::new_v4().to_string();
++    let session = open_account_session(&client, access_token, &device_id)
++        .await
++        .context("VK аккаунт: подтверждение Calls-сессии")?;
++    let response = retry(2, || async {
++        let response = post_form(
++            &client,
++            &session.api_url,
++            &[
++                ("method", "vchat.joinConversationByLink"),
++                ("session_key", session.session_key.as_str()),
++                ("application_key", OK_APPLICATION_KEY),
++                ("format", "JSON"),
++                ("joinLink", join_id),
++                ("isVideo", "false"),
++                ("isAudio", "false"),
++                ("protocolVersion", "5"),
++                ("capabilities", "2F7F"),
++            ],
++            RequestSite::Ok,
++        ).await?;
++        check_api_error(&response)?;
++        Ok(response)
++    }).await.context("VK аккаунт: присоединение к звонку")?;
++    let credentials = parse_turn_credentials(&response)
++        .context("VK аккаунт: TURN-параметры отсутствуют")?;
++    crate::log_error!("[VK AUTH] TURN-параметры получены через VK-аккаунт");
++    Ok(credentials)
++}
++
+ async fn open_account_session(
+     client: &Client,
+     access_token: &str,
+@@ -577,6 +639,14 @@ mod tests {
+         assert!(validated_api_url("https://api.ok.ru/#fragment").is_err());
+     }
+ 
++    #[test]
++    fn existing_call_hash_rejects_invalid_input() {
++        assert_eq!(existing_join_hash("https://vk.ru/call/join/abc_123/").unwrap(), "abc_123");
++        assert!(existing_join_hash("").is_err());
++        assert!(existing_join_hash("https://evil.example/x?token=secret").is_err());
++        assert!(existing_join_hash("abc/def?x=y").is_err());
++    }
++
+     #[test]
+     fn join_hash_supports_raw_and_full_links() {
+         assert_eq!(join_hash("hash"), Some("hash"));
